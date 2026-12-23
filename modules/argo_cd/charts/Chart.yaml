@@ -1,0 +1,6 @@
+apiVersion: v2
+name: argocd-apps
+description: Registers the Git repository and Argo CD Application for django-app
+type: application
+version: 0.1.0
+appVersion: "1.0.0"

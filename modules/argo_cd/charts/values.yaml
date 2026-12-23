@@ -1,0 +1,16 @@
+repositories:
+  - name: my-microservice-project
+    url: https://github.com/LilianaLukash/my-microservice-project.git
+    type: git
+
+applications:
+  - name: django-app
+    repoURL: https://github.com/LilianaLukash/my-microservice-project.git
+    path: charts/django-app
+    targetRevision: main
+    destination:
+      server: https://kubernetes.default.svc
+      namespace: django-app
+    automated:
+      prune: true
+      selfHeal: true

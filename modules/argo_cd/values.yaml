@@ -1,0 +1,14 @@
+global:
+  domain: argocd.local
+
+configs:
+  params:
+    server.insecure: true
+
+server:
+  extraArgs:
+    - --insecure
+  service:
+    type: LoadBalancer
+    servicePortHttp: 80
+    servicePortHttps: 443
