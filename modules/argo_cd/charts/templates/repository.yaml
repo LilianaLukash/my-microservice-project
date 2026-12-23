@@ -1,0 +1,15 @@
+{{- range .Values.repositories }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ .name }}
+  namespace: argocd
+  labels:
+    argocd.argoproj.io/secret-type: repository
+type: Opaque
+stringData:
+  type: {{ .type | default "git" | quote }}
+  url: {{ .url | quote }}
+  name: {{ .name | quote }}
+---
+{{- end }}

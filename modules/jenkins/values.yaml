@@ -1,0 +1,91 @@
+controller:
+  admin:
+    username: "${admin_user}"
+    password: "${admin_password}"
+  serviceType: LoadBalancer
+  servicePort: 8080
+  installPlugins:
+    - kubernetes
+    - workflow-aggregator
+    - git
+    - configuration-as-code
+    - job-dsl
+    - credentials-binding
+  JCasC:
+    defaultConfig: true
+    configScripts:
+      ecr-env: |
+        jenkins:
+          globalNodeProperties:
+            - envVars:
+                env:
+                  - key: ECR_REPOSITORY_URL
+                    value: "${ecr_repository_url}"
+                  - key: AWS_DEFAULT_REGION
+                    value: "us-west-2"
+                  - key: GIT_REPO_URL
+                    value: "${github_repo_url}"
+                  - key: GIT_BRANCH
+                    value: "main"
+      kubernetes-cloud: |
+        jenkins:
+          clouds:
+            - kubernetes:
+                name: "kubernetes"
+                serverUrl: "https://kubernetes.default"
+                namespace: "${jenkins_namespace}"
+                jenkinsUrl: "http://jenkins.${jenkins_namespace}.svc.cluster.local:8080"
+                jenkinsTunnel: "jenkins-agent.${jenkins_namespace}.svc.cluster.local:50000"
+                containerCapStr: "10"
+                maxRequestsPerHostStr: "32"
+                retentionTimeout: 5
+                connectTimeout: 60
+                readTimeout: 60
+                templates:
+                  - name: "django-kaniko"
+                    namespace: "${jenkins_namespace}"
+                    label: "django-kaniko kaniko"
+                    yaml: |-
+                      apiVersion: v1
+                      kind: Pod
+                      spec:
+                        containers:
+                          - name: kaniko
+                            image: gcr.io/kaniko-project/executor:debug
+                            command:
+                              - sleep
+                            args:
+                              - infinity
+                            tty: true
+                          - name: git
+                            image: alpine/git
+                            command:
+                              - sleep
+                            args:
+                              - infinity
+                            tty: true
+      pipeline-job: |
+        jobs:
+          - script: >
+              pipelineJob('django-app-ci') {
+                description('Build the Django image with Kaniko, push to ECR, and update Helm values for Argo CD')
+                definition {
+                  cpsScm {
+                    scm {
+                      git {
+                        remote {
+                          url('${github_repo_url}')
+                        }
+                        branches('*/${github_branch}')
+                      }
+                    }
+                    scriptPath('Jenkinsfile')
+                  }
+                }
+              }
+persistence:
+  enabled: true
+  storageClass: "${storage_class}"
+  size: 8Gi
+agent:
+  enabled: true
