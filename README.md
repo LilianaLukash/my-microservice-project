@@ -1,43 +1,199 @@
-# Lesson 8-9. Вивчення ArgoCD + CD
+# Lesson 10. Адміністрування баз даних — гнучкий Terraform-модуль для RDS і Aurora
 
-Домашнє завдання курсу **GoIT DevOps CI/CD**, тема 9: вивчення ArgoCD і побудова повного CI/CD pipeline.
+Домашнє завдання курсу **GoIT DevOps CI/CD**, тема 10: створення універсального Terraform-модуля `modules/rds`, який розгортає або класичний Amazon RDS, або кластер Amazon Aurora через прапорець `use_aurora`.
 
-Проєкт створює AWS-інфраструктуру в регіоні `us-west-2` і розгортає Django-застосунок з Lesson 4 в Amazon EKS за допомогою Jenkins (CI) та Argo CD (CD):
+Модуль додано до наявного проєкту з Lesson 8–9 (VPC, ECR, EKS, Jenkins, Argo CD, Helm chart Django). База даних створюється в приватних підмережах VPC і доступна лише з CIDR VPC.
 
-- віддалене зберігання Terraform state в S3 і блокування через DynamoDB;
-- VPC з публічними та приватними підмережами, Internet Gateway, NAT Gateway і тегами Kubernetes для `LoadBalancer`;
-- ECR-репозиторій для Docker-образів;
-- кластер EKS з managed node group, OIDC provider і аддоном `aws-ebs-csi-driver` (IRSA) для PersistentVolume;
-- Jenkins у кластері (Helm) з Kaniko/Git агентами та pipeline job;
-- Argo CD у кластері (Helm) з автоматичною синхронізацією Helm chart `django-app`.
+## Модуль `modules/rds`
 
-## Архітектура CI/CD
-
-```mermaid
-flowchart LR
-  Dev[Developer] -->|git push| GitHub[GitHub repository]
-  GitHub -->|SCM poll / manual build| Jenkins[Jenkins on EKS]
-  Jenkins -->|Kaniko build and push| ECR[Amazon ECR]
-  Jenkins -->|Git commit image.tag| GitHub
-  GitHub -->|watch charts/django-app| ArgoCD[Argo CD]
-  ArgoCD -->|Helm sync| EKS[EKS namespace django-app]
-  ECR -->|pull image| EKS
+```
+modules/rds/
+├── rds.tf         # aws_db_instance + aws_db_parameter_group (use_aurora = false)
+├── aurora.tf      # aws_rds_cluster + aws_rds_cluster_instance + aws_rds_cluster_parameter_group (use_aurora = true)
+├── shared.tf      # aws_db_subnet_group + aws_security_group (обидва режими)
+├── variables.tf   # типізовані змінні з описами, defaults і validation
+└── outputs.tf     # уніфіковані outputs для RDS і Aurora
 ```
 
-Потік змін:
+Поведінка:
 
-1. Розробник пушить код у GitHub (`Dockerfile`, Django-застосунок, `Jenkinsfile`, Helm chart).
-2. Jenkins запускає declarative pipeline на Kubernetes-агенті з контейнерами `kaniko` (`gcr.io/kaniko-project/executor:debug`) і `git` (`alpine/git`).
-3. Kaniko збирає Docker-образ і пушить його в Amazon ECR з тегами `${BUILD_NUMBER}` і `latest`.
-4. Контейнер `git` оновлює `image.tag` (і `image.repository`) у `charts/django-app/values.yaml`, комітить зміну і пушить її в гілку `main` з credentials `github-credentials`.
-5. Argo CD відстежує `charts/django-app` у `main`, автоматично синхронізує Helm-реліз у namespace `django-app` (`prune: true`, `selfHeal: true`, `CreateNamespace=true`).
-6. Поди Django стартують з нового образу з ECR.
+- `use_aurora = false` — створюються `aws_db_parameter_group` і `aws_db_instance`.
+- `use_aurora = true` — створюються `aws_rds_cluster_parameter_group`, `aws_rds_cluster` і `aws_rds_cluster_instance` (`aurora_instance_count`, за замовчуванням 1 writer; `>= 2` додає readers).
+- В обох режимах створюються спільні `aws_db_subnet_group` (приватні підмережі) і `aws_security_group`.
+- Порт `local.effective_port`: `5432` для PostgreSQL / Aurora PostgreSQL і `3306` для MySQL / Aurora MySQL, якщо `port = null`.
+- Якщо для Aurora передати базове ім’я движка, модуль мапить `postgres` → `aurora-postgresql` і `mysql` → `aurora-mysql`.
+- Сховище завжди шифрується (`storage_encrypted = true`), публічний доступ вимкнено (`publicly_accessible = false`).
 
-Jenkins відповідає за CI (збірка і запис бажаного стану в Git). Argo CD відповідає за CD (GitOps: кластер приводиться до стану Git).
+### Приклад: RDS PostgreSQL (`use_aurora = false`)
+
+```hcl
+module "rds" {
+  source = "./modules/rds"
+
+  identifier          = "lesson-db"
+  use_aurora          = false
+  engine              = "postgres"
+  engine_version      = "16.4"
+  instance_class      = "db.t3.medium"
+  multi_az            = false
+  allocated_storage   = 20
+  storage_type        = "gp3"
+  db_name             = "appdb"
+  username            = "dbadmin"
+  password            = var.db_password
+  vpc_id              = module.vpc.vpc_id
+  subnet_ids          = module.vpc.private_subnet_ids
+  allowed_cidr_blocks = [var.vpc_cidr_block]
+
+  db_parameters = [
+    {
+      name         = "max_connections"
+      value        = "200"
+      apply_method = "pending-reboot"
+    },
+    {
+      name         = "log_statement"
+      value        = "ddl"
+      apply_method = "immediate"
+    },
+    {
+      name         = "work_mem"
+      value        = "4096"
+      apply_method = "immediate"
+    }
+  ]
+}
+```
+
+### Приклад: Aurora PostgreSQL Cluster (`use_aurora = true`)
+
+```hcl
+module "rds" {
+  source = "./modules/rds"
+
+  identifier            = "lesson-db"
+  use_aurora            = true
+  engine                = "postgres" # автоматично стане aurora-postgresql
+  engine_version        = "16.4"
+  instance_class        = "db.t3.medium"
+  aurora_instance_count = 2 # writer + 1 reader
+  db_name               = "appdb"
+  username              = "dbadmin"
+  password              = var.db_password
+  vpc_id                = module.vpc.vpc_id
+  subnet_ids            = module.vpc.private_subnet_ids
+  allowed_cidr_blocks   = [var.vpc_cidr_block]
+
+  db_parameters = [
+    {
+      name         = "max_connections"
+      value        = "200"
+      apply_method = "pending-reboot"
+    },
+    {
+      name         = "log_statement"
+      value        = "all"
+      apply_method = "immediate"
+    },
+    {
+      name         = "work_mem"
+      value        = "4096"
+      apply_method = "immediate"
+    }
+  ]
+}
+```
+
+Можна також явно вказати `engine = "aurora-postgresql"` або `engine = "aurora-mysql"`.
+
+### Змінні `modules/rds`
+
+| Name | Type | Description | Default |
+| --- | --- | --- | --- |
+| `identifier` | `string` | Унікальний ідентифікатор RDS instance або Aurora cluster | `"lesson-db"` |
+| `use_aurora` | `bool` | `true` — Aurora cluster; `false` — standalone RDS instance | `false` |
+| `engine` | `string` | `postgres`, `mysql`, `aurora-postgresql`, `aurora-mysql`. Для Aurora базові імена мапляться автоматично | `"postgres"` |
+| `engine_version` | `string` | Версія движка | `"16.4"` |
+| `instance_class` | `string` | Клас інстанса RDS або Aurora | `"db.t3.medium"` |
+| `multi_az` | `bool` | Multi-AZ для standalone RDS (ігнорується в Aurora) | `false` |
+| `allocated_storage` | `number` | Розмір сховища в GiB для standalone RDS | `20` |
+| `storage_type` | `string` | Тип сховища RDS: `gp2`, `gp3`, `io1`, `io2`, `standard` | `"gp3"` |
+| `db_name` | `string` | Ім’я початкової бази даних | `"appdb"` |
+| `username` | `string` | Master username | `"dbadmin"` |
+| `password` | `string` (sensitive) | Master password | `"ChangeMe_DB_Pass123"` |
+| `port` | `number` | Порт БД. `null` → `5432` (PostgreSQL) або `3306` (MySQL) | `null` |
+| `vpc_id` | `string` | VPC, у якому створюється security group | required |
+| `subnet_ids` | `list(string)` | Приватні підмережі для DB subnet group (мінімум 2 AZ) | required |
+| `allowed_cidr_blocks` | `list(string)` | CIDR-блоки з доступом до порту БД | `[]` |
+| `allowed_security_group_ids` | `list(string)` | Додаткові security group з доступом до порту БД | `[]` |
+| `parameter_group_family` | `string` | Явне сімейство parameter group. `null` → визначається з engine/version | `null` |
+| `db_parameters` | `list(object)` | Параметри БД (`name`, `value`, `apply_method`) | `max_connections=200` (`pending-reboot`), `log_statement=ddl`, `work_mem=4096` |
+| `aurora_instance_count` | `number` | Кількість Aurora instances (`1` writer, `>= 2` readers) | `1` |
+| `backup_retention_period` | `number` | Термін зберігання автоматичних бекапів у днях | `7` |
+| `skip_final_snapshot` | `bool` | Пропустити фінальний snapshot під час destroy | `true` |
+| `deletion_protection` | `bool` | Захист від видалення | `false` |
+| `apply_immediately` | `bool` | Застосовувати зміни одразу | `true` |
+| `tags` | `map(string)` | Додаткові теги ресурсів | `{}` |
+
+### Як змінити тип бази даних
+
+Усі параметри задаються кореневими змінними в `variables.tf` або через `-var` / `terraform.tfvars`.
+
+**RDS ↔ Aurora**
+
+```bash
+# Standalone RDS PostgreSQL (типовий режим цього репозиторію)
+terraform plan -var="use_aurora=false" -var="db_engine=postgres" -var="db_engine_version=16.4"
+
+# Aurora PostgreSQL cluster з writer і reader
+terraform plan -var="use_aurora=true" -var="db_engine=postgres" -var="db_engine_version=16.4" -var="aurora_instance_count=2"
+```
+
+**PostgreSQL ↔ MySQL**
+
+```bash
+# RDS MySQL
+terraform plan -var="use_aurora=false" -var="db_engine=mysql" -var="db_engine_version=8.0.39"
+
+# Aurora MySQL
+terraform plan -var="use_aurora=true" -var="db_engine=mysql" -var="db_engine_version=8.0.mysql_aurora.3.08.0"
+```
+
+Для MySQL замініть `db_parameters` на параметри сімейства MySQL: `log_statement` і `work_mem` є параметрами PostgreSQL.
+
+**Версія движка, клас інстанса, Multi-AZ**
+
+```bash
+terraform plan \
+  -var="db_engine_version=16.4" \
+  -var="db_instance_class=db.t3.medium" \
+  -var="db_multi_az=true"
+```
+
+`db_multi_az` діє лише для standalone RDS. Aurora забезпечує високу доступність через `aurora_instance_count >= 2` (writer + readers у різних AZ subnet group).
+
+**Параметри `db_parameters`**
+
+Сімейство parameter group визначається автоматично:
+
+| Engine | Version example | Family |
+| --- | --- | --- |
+| `postgres` | `16.4` | `postgres16` |
+| `mysql` | `8.0.39` | `mysql8.0` |
+| `aurora-postgresql` | `16.4` | `aurora-postgresql16` |
+| `aurora-mysql` | `8.0.mysql_aurora.3.08.0` | `aurora-mysql8.0` |
+
+`max_connections` у PostgreSQL є статичним параметром, тому для нього потрібен `apply_method = "pending-reboot"`. `log_statement` може бути `"all"` або `"ddl"`. `work_mem` задається в кілобайтах (`"4096"` = 4 MiB).
+
+### Outputs модуля
+
+Уніфіковані outputs працюють в обох режимах: `endpoint`, `reader_endpoint`, `port`, `mode`, `db_subnet_group_name`, `security_group_id`, `parameter_group_name`, `arn`, `id`.
+
+У корені вони експортуються як `rds_endpoint`, `rds_reader_endpoint`, `rds_port`, `rds_mode` тощо.
 
 ## Структура проєкту
 
-Файли домашнього завдання розташовані в корені гілки `lesson-8-9`:
+Файли домашнього завдання розташовані в корені гілки `lesson-db-module`:
 
 ```
 .
@@ -63,6 +219,12 @@ Jenkins відповідає за CI (збірка і запис бажаног�
 │   ├── vpc/
 │   │   ├── vpc.tf
 │   │   ├── routes.tf
+│   │   ├── variables.tf
+│   │   └── outputs.tf
+│   ├── rds/
+│   │   ├── rds.tf
+│   │   ├── aurora.tf
+│   │   ├── shared.tf
 │   │   ├── variables.tf
 │   │   └── outputs.tf
 │   ├── ecr/
@@ -105,12 +267,34 @@ Jenkins відповідає за CI (збірка і запис бажаног�
 
 Кореневі файли Terraform:
 
-- `main.tf` — AWS, Kubernetes і Helm providers. Kubernetes/Helm беруть `cluster_endpoint`, `cluster_certificate_authority_data` з `module.eks` і токен з `data.aws_eks_cluster_auth.this`. Підключаються модулі `s3_backend`, `vpc`, `ecr`, `eks`, `jenkins` і `argo_cd`. Для `jenkins` і `argo_cd` явно передаються `providers`, щоб `terraform validate` працював коректно.
-- `backend.tf` — remote backend: S3 `liliana-lukash-terraform-state-lesson-8-9`, ключ `lesson-8-9/terraform.tfstate`, DynamoDB `terraform-locks`, `encrypt = true`.
-- `outputs.tf` — S3, DynamoDB, VPC, ECR URL, ім’я та endpoint EKS, команди доступу до Jenkins і Argo CD.
-- `variables.tf` — облікові дані Jenkins (пароль позначено як `sensitive`) і URL GitHub-репозиторію.
+- `main.tf` — AWS, Kubernetes і Helm providers. Підключаються модулі `s3_backend`, `vpc`, `rds`, `ecr`, `eks`, `jenkins` і `argo_cd`. `module.rds` отримує `module.vpc.vpc_id`, `module.vpc.private_subnet_ids` і `allowed_cidr_blocks = [var.vpc_cidr_block]`.
+- `backend.tf` — remote backend: S3 `liliana-lukash-terraform-state-lesson-8-9`, ключ `lesson-db-module/terraform.tfstate`, DynamoDB `terraform-locks`, `encrypt = true`.
+- `outputs.tf` — S3, DynamoDB, VPC, RDS/Aurora, ECR URL, EKS, Jenkins і Argo CD.
+- `variables.tf` — параметри VPC і бази даних (`use_aurora`, `db_engine`, `db_engine_version`, `db_instance_class`, `db_multi_az`, `db_parameters` тощо), облікові дані Jenkins і URL GitHub-репозиторію.
 
-## Модулі Terraform
+## Решта інфраструктури (Lesson 8–9)
+
+Проєкт також створює AWS-інфраструктуру в регіоні `us-west-2` і розгортає Django-застосунок в Amazon EKS за допомогою Jenkins (CI) та Argo CD (CD):
+
+- віддалене зберігання Terraform state в S3 і блокування через DynamoDB;
+- VPC з публічними та приватними підмережами, Internet Gateway, NAT Gateway і тегами Kubernetes для `LoadBalancer`;
+- ECR-репозиторій для Docker-образів;
+- кластер EKS з managed node group, OIDC provider і аддоном `aws-ebs-csi-driver` (IRSA);
+- Jenkins у кластері (Helm) з Kaniko/Git агентами та pipeline job;
+- Argo CD у кластері (Helm) з автоматичною синхронізацією Helm chart `django-app`.
+
+### Архітектура CI/CD
+
+```mermaid
+flowchart LR
+  Dev[Developer] -->|git push| GitHub[GitHub repository]
+  GitHub -->|SCM poll / manual build| Jenkins[Jenkins on EKS]
+  Jenkins -->|Kaniko build and push| ECR[Amazon ECR]
+  Jenkins -->|Git commit image.tag| GitHub
+  GitHub -->|watch charts/django-app| ArgoCD[Argo CD]
+  ArgoCD -->|Helm sync| EKS[EKS namespace django-app]
+  ECR -->|pull image| EKS
+```
 
 ### `modules/s3-backend`
 
@@ -118,7 +302,7 @@ S3-бакет `liliana-lukash-terraform-state-lesson-8-9` з versioning, шиф�
 
 ### `modules/vpc`
 
-Мережа `lesson-8-9-vpc` (`10.0.0.0/16`) з трьома публічними і трьома приватними підмережами, IGW, NAT Gateway і тегами Kubernetes для LoadBalancer.
+Мережа `lesson-8-9-vpc` (`10.0.0.0/16`) з трьома публічними і трьома приватними підмережами, IGW, NAT Gateway і тегами Kubernetes для LoadBalancer. Приватні підмережі використовуються модулем RDS.
 
 ### `modules/ecr`
 
@@ -126,42 +310,19 @@ S3-бакет `liliana-lukash-terraform-state-lesson-8-9` з versioning, шиф�
 
 ### `modules/eks`
 
-Кластер `lesson-8-9-eks` і node group `lesson-8-9-nodes`. Файл `aws_ebs_csi_driver.tf` створює:
-
-- `aws_iam_openid_connect_provider` для IRSA;
-- IAM-роль з політикою `AmazonEBSCSIDriverPolicy` для `system:serviceaccount:kube-system:ebs-csi-controller-sa`;
-- EKS addon `aws-ebs-csi-driver`, щоб PVC (зокрема Jenkins) отримували томи EBS автоматично.
-
-До IAM-ролі worker nodes додано `AmazonEC2ContainerRegistryPowerUser`, щоб Kaniko міг пушити образи в ECR.
+Кластер `lesson-8-9-eks` і node group `lesson-8-9-nodes`. Файл `aws_ebs_csi_driver.tf` створює OIDC provider, IAM-роль для IRSA і EKS addon `aws-ebs-csi-driver`.
 
 ### `modules/jenkins`
 
-- `providers.tf` — `required_providers` для `kubernetes` і `helm` без локальної конфігурації провайдерів;
-- namespace `jenkins`;
-- StorageClass `gp3` на базі EBS CSI;
-- Helm release `jenkins` з `https://charts.jenkins.io`;
-- `values.yaml` — Service `LoadBalancer`, persistence на `gp3`, JCasC: Kubernetes cloud з pod template (`kaniko` + `git`) і pipeline job `django-app-ci` для `https://github.com/LilianaLukash/my-microservice-project.git`.
+Namespace `jenkins`, StorageClass `gp3`, Helm release Jenkins, Service `LoadBalancer`, pipeline job `django-app-ci`.
 
 ### `modules/argo_cd`
 
-- namespace `argocd`;
-- Helm release `argo-cd` з `https://argoproj.github.io/argo-helm`, Service `LoadBalancer`, `server.insecure=true` для демо-доступу HTTP;
-- другий Helm release `argocd-apps` з локального chart `./charts`, який реєструє Git-репозиторій і Argo CD `Application`.
-
-Chart `modules/argo_cd/charts`:
-
-- `repository.yaml` — Secret з label `argocd.argoproj.io/secret-type: repository`;
-- `application.yaml` — `Application` `django-app`, path `charts/django-app`, `targetRevision: main`, namespace `django-app`, automated sync (`prune`, `selfHeal`) і `CreateNamespace=true`.
+Namespace `argocd`, Helm release `argo-cd` і локальний chart, який реєструє Git-репозиторій і Argo CD `Application` `django-app`.
 
 ## Helm chart `charts/django-app`
 
-Chart з Lesson 7, адаптований для GitOps:
-
-- Deployment, Service `LoadBalancer` (`80` → `8000`), ConfigMap і HPA;
-- `image.repository` / `image.tag` оновлює Jenkins після успішної збірки;
-- Argo CD синхронізує chart у namespace `django-app`.
-
-Для повної готовності подів PostgreSQL має бути доступний за значеннями ConfigMap (`POSTGRES_HOST=db`). Для HPA потрібен Metrics Server.
+Chart з Lesson 7, адаптований для GitOps: Deployment, Service `LoadBalancer` (`80` → `8000`), ConfigMap і HPA. Для повної готовності подів PostgreSQL має бути доступний за значеннями ConfigMap (`POSTGRES_HOST`). Endpoint бази можна взяти з `terraform output -raw rds_endpoint`.
 
 ## Перший запуск і S3 backend (bootstrap)
 
@@ -181,6 +342,8 @@ terraform validate
 terraform init -migrate-state
 ```
 
+**Увага щодо S3 state bucket:** `backend.tf` зберігає state у бакеті `liliana-lukash-terraform-state-lesson-8-9`. Не видаляйте бакет, поки в ньому є актуальний state. `terraform destroy` у цьому проєкті також знищує бакет state і DynamoDB-таблицю блокувань, бо вони описані модулем `s3_backend`.
+
 ## 1. Terraform
 
 Переконайтеся, що AWS credentials налаштовані для регіону `us-west-2`.
@@ -195,6 +358,8 @@ terraform apply
 
 ```bash
 terraform output
+terraform output -raw rds_endpoint
+terraform output -raw rds_port
 terraform output -raw ecr_repository_url
 terraform output -raw kubeconfig_command
 ```
@@ -205,6 +370,13 @@ terraform output -raw kubeconfig_command
 terraform fmt -check -recursive
 terraform init -backend=false
 terraform validate
+```
+
+Окрема перевірка модуля бази даних:
+
+```bash
+terraform -chdir=modules/rds init -backend=false
+terraform -chdir=modules/rds validate
 ```
 
 Підключення `kubectl`:
@@ -248,19 +420,6 @@ Pipeline пушить оновлений `values.yaml` у `main` з Jenkins cred
 
 Job `django-app-ci` створюється автоматично через JCasC і читає `Jenkinsfile` з гілки `lesson-8-9`.
 
-Запуск pipeline:
-
-1. Відкрийте job `django-app-ci`.
-2. Натисніть **Build Now**.
-3. Перевірте stages: Checkout → Build and push to ECR → Update `image.tag` → Commit and push to `main`.
-4. В ECR має з’явитися образ з тегом номера збірки:
-
-```bash
-aws ecr list-images --repository-name lesson-8-9-ecr --region us-west-2
-```
-
-Kaniko використовує IAM-роль worker nodes для автентифікації в ECR.
-
 ## 3. Argo CD
 
 ```bash
@@ -269,32 +428,6 @@ terraform output -raw argocd_admin_password_command
 
 echo "http://$(terraform output -raw argocd_url_command)"
 terraform output -raw argocd_admin_password_command; echo
-```
-
-Увійдіть як `admin` з початковим паролем із secret `argocd-initial-admin-secret`.
-
-Перевірка синхронізації:
-
-```bash
-kubectl get applications -n argocd
-kubectl get pods,svc,hpa -n django-app
-kubectl get secret -n argocd -l argocd.argoproj.io/secret-type=repository
-```
-
-В UI Argo CD застосунок `django-app` має бути `Synced` і `Healthy` після того, як chart `charts/django-app` доступний у гілці `main`. Після успішного Jenkins build Argo CD підхоплює новий `image.tag` і оновлює Deployment.
-
-Зовнішня адреса Django:
-
-```bash
-kubectl get svc -n django-app
-```
-
-Відкрийте `http://<EXTERNAL-IP>/`.
-
-Для HPA:
-
-```bash
-kubectl apply -f https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
 ```
 
 Локальна перевірка Helm charts без кластера:
@@ -317,4 +450,4 @@ kubectl delete svc --all -n django-app --ignore-not-found
 terraform destroy
 ```
 
-**Увага щодо вартості AWS:** EKS control plane, worker nodes (`t3.medium`), NAT Gateway, Elastic IP, EBS-томи і LoadBalancer є платними ресурсами. `terraform destroy` видаляє не лише VPC, ECR, EKS, Jenkins і Argo CD, а й **S3-бакет state** та **DynamoDB-таблицю блокувань**. Після перевірки завжди виконуйте `terraform destroy`, щоб не залишати платні ресурси в AWS.
+**Увага щодо вартості AWS:** RDS / Aurora (`db.t3.medium`), EKS control plane, worker nodes, NAT Gateway, Elastic IP, EBS-томи і LoadBalancer є платними ресурсами. Aurora з `aurora_instance_count >= 2` тарифікує кожен instance окремо. `terraform destroy` видаляє VPC, RDS/Aurora, ECR, EKS, Jenkins, Argo CD, а також **S3-бакет state** та **DynamoDB-таблицю блокувань**. Після перевірки завжди виконуйте `terraform destroy`, щоб не залишати платні ресурси в AWS. Не застосовуйте цю конфігурацію до production-акаунта без зміни пароля БД і `skip_final_snapshot = false`.
