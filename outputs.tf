@@ -103,3 +103,53 @@ output "argocd_admin_password_command" {
   description = "Command that prints the initial Argo CD admin password"
   value       = module.argo_cd.argocd_admin_password_command
 }
+
+output "rds_mode" {
+  description = "Database deployment mode: rds or aurora"
+  value       = module.rds.mode
+}
+
+output "rds_endpoint" {
+  description = "Writer endpoint of the RDS instance or Aurora cluster"
+  value       = module.rds.endpoint
+}
+
+output "rds_reader_endpoint" {
+  description = "Reader endpoint of the database"
+  value       = module.rds.reader_endpoint
+}
+
+output "rds_port" {
+  description = "Database port"
+  value       = module.rds.port
+}
+
+output "rds_db_subnet_group_name" {
+  description = "Name of the DB subnet group"
+  value       = module.rds.db_subnet_group_name
+}
+
+output "rds_security_group_id" {
+  description = "ID of the database security group"
+  value       = module.rds.security_group_id
+}
+
+output "rds_parameter_group_name" {
+  description = "Name of the RDS or Aurora parameter group"
+  value       = module.rds.parameter_group_name
+}
+
+output "rds_arn" {
+  description = "ARN of the RDS instance or Aurora cluster"
+  value       = module.rds.arn
+}
+
+output "rds_id" {
+  description = "ID of the RDS instance or Aurora cluster"
+  value       = module.rds.id
+}
+
+output "rds_engine" {
+  description = "Effective database engine after Aurora name mapping"
+  value       = module.rds.engine
+}

@@ -51,12 +51,40 @@ module "s3_backend" {
 
 module "vpc" {
   source             = "./modules/vpc"
-  vpc_cidr_block     = "10.0.0.0/16"
+  vpc_cidr_block     = var.vpc_cidr_block
   public_subnets     = ["10.0.1.0/24", "10.0.2.0/24", "10.0.3.0/24"]
   private_subnets    = ["10.0.4.0/24", "10.0.5.0/24", "10.0.6.0/24"]
   availability_zones = ["us-west-2a", "us-west-2b", "us-west-2c"]
   vpc_name           = "lesson-8-9-vpc"
   cluster_name       = "lesson-8-9-eks"
+}
+
+module "rds" {
+  source = "./modules/rds"
+
+  identifier                 = var.db_identifier
+  use_aurora                 = var.use_aurora
+  engine                     = var.db_engine
+  engine_version             = var.db_engine_version
+  instance_class             = var.db_instance_class
+  multi_az                   = var.db_multi_az
+  allocated_storage          = var.db_allocated_storage
+  storage_type               = var.db_storage_type
+  db_name                    = var.db_name
+  username                   = var.db_username
+  password                   = var.db_password
+  port                       = var.db_port
+  vpc_id                     = module.vpc.vpc_id
+  subnet_ids                 = module.vpc.private_subnet_ids
+  allowed_cidr_blocks        = [var.vpc_cidr_block]
+  allowed_security_group_ids = var.db_allowed_security_group_ids
+  parameter_group_family     = var.db_parameter_group_family
+  db_parameters              = var.db_parameters
+  aurora_instance_count      = var.aurora_instance_count
+  backup_retention_period    = var.db_backup_retention_period
+  skip_final_snapshot        = var.db_skip_final_snapshot
+  deletion_protection        = var.db_deletion_protection
+  apply_immediately          = var.db_apply_immediately
 }
 
 module "ecr" {
